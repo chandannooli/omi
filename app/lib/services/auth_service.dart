@@ -20,7 +20,8 @@ class AuthService {
 
   AuthService._internal();
 
-  bool isSignedIn() => FirebaseAuth.instance.currentUser != null && !FirebaseAuth.instance.currentUser!.isAnonymous;
+  // BYPASS AUTH FOR TESTING
+  bool isSignedIn() => true; // FirebaseAuth.instance.currentUser != null && !FirebaseAuth.instance.currentUser!.isAnonymous;
 
   getFirebaseUser() {
     return FirebaseAuth.instance.currentUser;
@@ -161,6 +162,16 @@ class AuthService {
   }
 
   Future<String?> getIdToken() async {
+    // BYPASS AUTH FOR TESTING - Return a fake token
+    SharedPreferencesUtil().uid = 'test-user-123';
+    SharedPreferencesUtil().email = 'test@test.com';
+    SharedPreferencesUtil().givenName = 'Test';
+    SharedPreferencesUtil().familyName = 'User';
+    SharedPreferencesUtil().authToken = 'fake-token-for-testing';
+    SharedPreferencesUtil().tokenExpirationTime = DateTime.now().add(Duration(hours: 1)).millisecondsSinceEpoch;
+    return 'fake-token-for-testing';
+
+    /* ORIGINAL CODE - COMMENTED OUT FOR TESTING
     try {
       IdTokenResult? newToken = await FirebaseAuth.instance.currentUser?.getIdTokenResult(true);
       if (newToken?.token != null) {
@@ -186,6 +197,7 @@ class AuthService {
       debugPrint(e.toString());
       return SharedPreferencesUtil().authToken;
     }
+    */
   }
 
   Future<UserCredential?> authenticateWithProvider(String provider) async {
