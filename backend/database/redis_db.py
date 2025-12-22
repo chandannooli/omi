@@ -12,6 +12,8 @@ r = redis.Redis(
     username='default',
     password=os.getenv('REDIS_DB_PASSWORD'),
     health_check_interval=30,
+    ssl=True,
+    decode_responses=True,
 )
 
 
@@ -87,13 +89,13 @@ def is_username_taken(username: str) -> bool:
 def get_uid_by_username(username: str) -> str | None:
     """Get the UID that owns this username"""
     uid = r.get(f'username:{username}:uid')
-    return uid.decode() if uid else None
+    return uid if uid else None
 
 
 def get_usernames_by_uid(uid: str) -> List[str]:
     """Get all usernames owned by a UID"""
     usernames = r.smembers(f'uid:{uid}:usernames')
-    return [u.decode() for u in usernames] if usernames else []
+    return list(usernames) if usernames else []
 
 
 def delete_username(username: str):
@@ -190,7 +192,7 @@ def get_specific_user_review(app_id: str, uid: str) -> dict:
 
 def migrate_user_apps_reviews(prev_uid: str, new_uid: str):
     for key in r.scan_iter(f'plugins:*:reviews'):
-        app_id = key.decode().split(':')[1]
+        app_id = key.split(':')[1]
         reviews = r.get(key)
         if not reviews:
             continue
@@ -209,7 +211,7 @@ def get_user_paid_app(app_id: str, uid: str) -> str:
     val = r.get(f'users:{uid}:paid_apps:{app_id}')
     if not val:
         return None
-    return val.decode()
+    return val
 
 
 def set_user_app_subscription_customer_id(app_id: str, uid: str, customer_id: str):
@@ -222,7 +224,7 @@ def get_user_app_subscription_customer_id(app_id: str, uid: str) -> str:
     val = r.get(f'users:{uid}:app_subs:{app_id}:customer_id')
     if not val:
         return None
-    return val.decode()
+    return val
 
 
 def enable_app(uid: str, app_id: str):
@@ -237,7 +239,7 @@ def get_enabled_apps(uid: str):
     val = r.smembers(f'users:{uid}:enabled_plugins')
     if not val:
         return []
-    return [x.decode() for x in val]
+    return list(val)
 
 
 def get_app_reviews(app_id: str) -> dict:
@@ -309,7 +311,7 @@ def get_cached_user_name(uid: str) -> str:
     name = r.get(f'users:{uid}:name')
     if not name:
         return 'User'
-    return name.decode()
+    return name
 
 
 # TODO: cache memories if speed improves dramatically
@@ -334,7 +336,7 @@ def get_cached_signed_url(blob_path: str) -> str:
     signed_url = r.get(f'urls:{blob_path}')
     if not signed_url:
         return ''
-    return signed_url.decode()
+    return signed_url
 
 
 def cache_user_geolocation(uid: str, geolocation: dict):
@@ -362,7 +364,7 @@ def get_conversation_uid(conversation_id: str) -> str:
     uid = r.get(f'memories-visibility:{conversation_id}')
     if not uid:
         return ''
-    return uid.decode()
+    return uid
 
 
 def get_conversation_uids(conversation_ids: list) -> dict:
@@ -376,7 +378,7 @@ def get_conversation_uids(conversation_ids: list) -> dict:
     conversation_uids = {}
     for conversation_id, uid in zip(conversation_ids, uids):
         if uid:
-            conversation_uids[conversation_id] = uid.decode()
+            conversation_uids[conversation_id] = uid
     return conversation_uids
 
 
@@ -392,7 +394,7 @@ def get_public_conversations() -> List[str]:
     val = r.smembers('public-memories')
     if not val:
         return []
-    return [x.decode() for x in val]
+    return list(val)
 
 
 def set_in_progress_conversation_id(uid: str, conversation_id: str, ttl: int = 300):
@@ -408,7 +410,7 @@ def get_in_progress_conversation_id(uid: str) -> str:
     conversation_id = r.get(f'users:{uid}:in_progress_memory_id')
     if not conversation_id:
         return ''
-    return conversation_id.decode()
+    return conversation_id
 
 
 def set_user_webhook_db(uid: str, wtype: str, url: str):
@@ -427,14 +429,14 @@ def user_webhook_status_db(uid: str, wtype: str):
     status = r.get(f'users:{uid}:developer:webhook_status:{wtype}')
     if status is None:
         return None
-    return status.decode() == str(True).lower()
+    return status == str(True).lower()
 
 
 def get_user_webhook_db(uid: str, wtype: str) -> str:
     url = r.get(f'users:{uid}:developer:webhook:{wtype}')
     if not url:
         return ''
-    return url.decode()
+    return url
 
 
 def get_filter_category_items(uid: str, category: str, limit: Optional[int] = None) -> List[str]:
@@ -448,7 +450,7 @@ def get_filter_category_items(uid: str, category: str, limit: Optional[int] = No
 
     if not val:
         return []
-    return [x.decode() for x in val]
+    return list(val) if isinstance(val, set) else val
 
 
 def add_filter_category_item(uid: str, category: str, item: str):
@@ -498,7 +500,7 @@ def get_user_preferred_app(uid: str) -> Optional[str]:
     """Retrieves the user's preferred app ID, if set."""
     key = f'user:{uid}:preferred_app'
     app_id = r.get(key)
-    return app_id.decode() if app_id else None
+    return app_id if app_id else None
 
 
 @try_catch_decorator
@@ -513,7 +515,7 @@ def get_user_data_protection_level(uid: str) -> Optional[str]:
     """Retrieves the user's cached data protection level."""
     key = f'user:{uid}:data_protection_level'
     level = r.get(key)
-    return level.decode() if level else None
+    return level if level else None
 
 
 # ******************************************************
@@ -531,7 +533,7 @@ def cache_mcp_api_key(hashed_key: str, user_id: str, ttl: int = 3600):
 def get_cached_mcp_api_key_user_id(hashed_key: str) -> Optional[str]:
     """Retrieves the user_id for a given hashed MCP API key from cache."""
     user_id = r.get(f'mcp_api_key:{hashed_key}')
-    return user_id.decode() if user_id else None
+    return user_id if user_id else None
 
 
 @try_catch_decorator
@@ -554,7 +556,7 @@ def cache_dev_api_key(hashed_key: str, user_id: str, ttl: int = 3600):
 def get_cached_dev_api_key_user_id(hashed_key: str) -> Optional[str]:
     """Retrieves the user_id for a given hashed Developer API key from cache."""
     user_id = r.get(f'dev_api_key:{hashed_key}')
-    return user_id.decode() if user_id else None
+    return user_id if user_id else None
 
 
 @try_catch_decorator
@@ -614,7 +616,7 @@ def set_auth_session(session_id: str, session_data: dict, ttl: int = 600):
 def get_auth_session(session_id: str) -> dict:
     """Retrieve auth session data"""
     data = r.get(f'auth_session:{session_id}')
-    return json.loads(data.decode('utf-8')) if data else None
+    return json.loads(data) if data else None
 
 
 @try_catch_decorator
@@ -627,7 +629,7 @@ def set_auth_code(auth_code: str, firebase_token: str, ttl: int = 300):
 def get_auth_code(auth_code: str) -> str:
     """Retrieve Firebase token by auth code"""
     token = r.get(f'auth_code:{auth_code}')
-    return token.decode('utf-8') if token else None
+    return token if token else None
 
 
 @try_catch_decorator
@@ -672,7 +674,7 @@ CONVERSATION_SUMMARY_APPS_KEY = 'conversation_summary_app_ids'
 def get_conversation_summary_app_ids() -> List[str]:
     """Get list of conversation summary app IDs from Redis"""
     app_ids = r.smembers(CONVERSATION_SUMMARY_APPS_KEY)
-    return [app_id.decode('utf-8') if isinstance(app_id, bytes) else app_id for app_id in app_ids] if app_ids else []
+    return list(app_ids) if app_ids else []
 
 
 @try_catch_decorator
@@ -729,7 +731,7 @@ def get_speech_profile_duration(uid: str) -> Optional[float]:
     """Get cached speech profile duration"""
     val = r.get(f'users:{uid}:speech_profile_duration')
     if val:
-        return float(val.decode())
+        return float(val)
     return None
 
 

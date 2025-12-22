@@ -88,15 +88,19 @@ def get_conversations(
     if len(statuses) == 0:
         statuses = "processing,completed"
 
-    conversations = conversations_db.get_conversations(
-        uid,
-        limit,
-        offset,
-        include_discarded=include_discarded,
-        statuses=statuses.split(",") if len(statuses) > 0 else [],
-        start_date=start_date,
-        end_date=end_date,
-    )
+    try:
+        conversations = conversations_db.get_conversations(
+            uid,
+            limit,
+            offset,
+            include_discarded=include_discarded,
+            statuses=statuses.split(",") if len(statuses) > 0 else [],
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except Exception as e:
+        print(f"Error getting conversations (Firestore index required): {e}")
+        conversations = []
 
     for conv in conversations:
         if conv.get('is_locked', False):

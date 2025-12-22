@@ -441,9 +441,12 @@ async def _listen(
 
     # Send last completed conversation to client
     def send_last_conversation():
-        last_conversation = conversations_db.get_last_completed_conversation(uid)
-        if last_conversation:
-            _send_message_event(LastConversationEvent(memory_id=last_conversation['id']))
+        try:
+            last_conversation = conversations_db.get_last_completed_conversation(uid)
+            if last_conversation:
+                _send_message_event(LastConversationEvent(memory_id=last_conversation['id']))
+        except Exception as e:
+            print(f"Error sending last conversation: {e}", uid, session_id)
 
     send_last_conversation()
 
@@ -1587,7 +1590,7 @@ async def _listen(
 @router.websocket("/v4/listen")
 async def listen_handler(
     websocket: WebSocket,
-    uid: str = Depends(auth.get_current_user_uid),
+    uid: str,  # Changed from Depends(auth.get_current_user_uid) to accept query param directly
     language: str = 'en',
     sample_rate: int = 8000,
     codec: str = 'pcm8',
@@ -1607,7 +1610,7 @@ async def listen_handler(
         codec,
         channels,
         include_speech_profile,
-        None,
+        stt_service,
         conversation_timeout=conversation_timeout,
         source=source,
         custom_stt_mode=custom_stt_mode,

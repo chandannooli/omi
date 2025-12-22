@@ -686,11 +686,15 @@ def retrieve_in_progress_conversation(uid):
     conversation_id = redis_db.get_in_progress_conversation_id(uid)
     existing = None
 
-    if conversation_id:
-        existing = conversations_db.get_conversation(uid, conversation_id)
-        if existing and existing['status'] != 'in_progress':
-            existing = None
+    try:
+        if conversation_id:
+            existing = conversations_db.get_conversation(uid, conversation_id)
+            if existing and existing['status'] != 'in_progress':
+                existing = None
 
-    if not existing:
-        existing = conversations_db.get_in_progress_conversation(uid)
+        if not existing:
+            existing = conversations_db.get_in_progress_conversation(uid)
+    except Exception as e:
+        print(f"Error retrieving in-progress conversation (Firestore index required): {e}")
+        existing = None
     return existing

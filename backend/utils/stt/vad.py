@@ -11,8 +11,21 @@ from database import redis_db
 
 torch.set_num_threads(1)
 torch.hub.set_dir('pretrained_models')
-model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad', model='silero_vad')
-(get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks) = utils
+
+# Lazy load the model to avoid blocking startup
+model = None
+utils = None
+get_speech_timestamps = None
+save_audio = None
+read_audio = None
+VADIterator = None
+collect_chunks = None
+
+def _load_vad_model():
+    global model, utils, get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks
+    if model is None:
+        model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad', model='silero_vad')
+        (get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks) = utils
 
 
 class SpeechState(str, Enum):
@@ -50,6 +63,7 @@ def is_speech_present(data, vad_iterator, window_size_samples=256):
 
 
 def is_audio_empty(file_path, sample_rate=8000):
+    _load_vad_model()
     wav = read_audio(file_path)
     timestamps = get_speech_timestamps(wav, model, sampling_rate=sample_rate)
     if len(timestamps) == 1:

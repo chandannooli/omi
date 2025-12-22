@@ -19,6 +19,7 @@ class TranscriptSegment(BaseModel):
     speaker_id: Optional[int] = None
     is_user: bool
     person_id: Optional[str] = None
+    speaker_name: Optional[str] = None  # Speaker name from voice identification
     start: float
     end: float
     translations: Optional[List[Translation]] = []

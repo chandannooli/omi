@@ -158,3 +158,16 @@ def _handle_segment_embedding_matching(uid: str, file_path: str, segments: List[
         for i, segment in enumerate(segments):
             segment.is_user = matches[i]['is_user']
             segment.person_id = matches[i].get('person_id')
+
+        # Add voice-based speaker identification
+        try:
+            from utils.speaker_identification import identify_speakers_from_segments
+            speaker_matches = identify_speakers_from_segments(uid, file_path, [s.dict() for s in segments])
+            for i, segment in enumerate(segments):
+                if speaker_matches[i].get('speaker_name'):
+                    segment.speaker_name = speaker_matches[i]['speaker_name']
+                    # Override person_id if we found a better match
+                    if speaker_matches[i].get('person_id'):
+                        segment.person_id = speaker_matches[i]['person_id']
+        except Exception as e:
+            print(f"Speaker identification failed: {e}")
