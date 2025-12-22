@@ -64,7 +64,7 @@ from utils.other import endpoints as auth
 from utils.other.storage import get_profile_audio_if_exists, get_user_has_speech_profile
 from utils.other.task import safe_create_task
 from utils.pusher import connect_to_trigger_pusher
-from utils.speaker_identification import detect_speaker_from_text
+from utils.speaker_identification import detect_speaker_from_text, get_speaker_service
 from utils.stt.streaming import (
     STTService,
     get_stt_service_for_language,
@@ -249,6 +249,15 @@ async def _listen(
     seconds_to_trim = None
     seconds_to_add = None
     current_conversation_id = None
+
+    # Real-time speaker identification cache (speaker_id -> (speaker_name, person_id, timestamp))
+    speaker_voice_cache: Dict[int, Tuple[str, str, float]] = {}
+    speaker_cache_ttl = 30.0  # Cache for 30 seconds
+    
+    # Cache shared speakers list per session to avoid repeated DB queries
+    cached_shared_speakers: Optional[List[Dict[str, Any]]] = None
+    shared_speakers_cache_time: Optional[float] = None
+    shared_speakers_cache_ttl = 300.0  # Cache for 5 minutes
 
     async def _record_usage_periodically():
         nonlocal websocket_active, last_usage_record_timestamp, words_transcribed_since_last_record
@@ -1026,6 +1035,7 @@ async def _listen(
     async def stream_transcript_process():
         nonlocal websocket_active, realtime_segment_buffers, realtime_photo_buffers, websocket, seconds_to_trim
         nonlocal current_conversation_id, translation_enabled, speech_profile_processed, speaker_to_person_map, suggested_segments, words_transcribed_since_last_record, last_transcript_time
+        nonlocal cached_shared_speakers, shared_speakers_cache_time
 
         while websocket_active or len(realtime_segment_buffers) > 0 or len(realtime_photo_buffers) > 0:
             await asyncio.sleep(0.6)
@@ -1091,7 +1101,27 @@ async def _listen(
                 if translation_enabled:
                     await translate(conversation.transcript_segments[starts:ends], conversation.id)
 
-                # Speaker detection
+                # Speaker detection with caching and batch processing
+                current_time = time.time()
+                
+                # Load/cache shared speakers list (refresh every 5 minutes)
+                if cached_shared_speakers is None or (
+                    shared_speakers_cache_time is None or 
+                    current_time - shared_speakers_cache_time > shared_speakers_cache_ttl
+                ):
+                    try:
+                        from database import speaker_shares as speaker_shares_db
+                        cached_shared_speakers = speaker_shares_db.get_shared_speakers(uid)
+                        shared_speakers_cache_time = current_time
+                        print(f"Cached {len(cached_shared_speakers)} shared speakers for user {uid}", session_id)
+                    except Exception as e:
+                        print(f"Failed to load shared speakers: {e}", uid, session_id)
+                        cached_shared_speakers = []
+
+                # Collect segments that need identification
+                segments_needing_identification = []
+                segments_for_batch = []  # For batch processing
+                
                 for segment in conversation.transcript_segments[starts:ends]:
                     if segment.person_id or segment.is_user or segment.id in suggested_segments:
                         continue
@@ -1111,7 +1141,113 @@ async def _listen(
                             suggested_segments.add(segment.id)
                             continue
 
-                    # Text-based detection
+                    # Check voice cache first
+                    if segment.speaker_id in speaker_voice_cache:
+                        cached_name, cached_person_id, cached_time = speaker_voice_cache[segment.speaker_id]
+                        if current_time - cached_time < speaker_cache_ttl:
+                            _send_message_event(
+                                SpeakerLabelSuggestionEvent(
+                                    speaker_id=segment.speaker_id,
+                                    person_id=cached_person_id,
+                                    person_name=cached_name,
+                                    segment_id=segment.id,
+                                )
+                            )
+                            suggested_segments.add(segment.id)
+                            speaker_to_person_map[segment.speaker_id] = (cached_person_id, cached_name)
+                            continue
+
+                    # Add to batch processing list
+                    segments_needing_identification.append(segment)
+
+                # Batch process segments that need identification
+                if segments_needing_identification:
+                    try:
+                        speaker_service = get_speaker_service()
+                        if speaker_service.enabled and current_conversation_id:
+                            # Get audio file once for all segments
+                            from utils.other.storage import get_conversation_recording_if_exists
+                            from pydub import AudioSegment as PydubAudioSegment
+                            audio_file_path = get_conversation_recording_if_exists(uid, current_conversation_id)
+
+                            if audio_file_path:
+                                try:
+                                    # Load full audio once
+                                    full_audio = PydubAudioSegment.from_wav(audio_file_path)
+                                    
+                                    # Extract audio bytes for all segments
+                                    audio_bytes_list = []
+                                    valid_segments = []
+                                    
+                                    for segment in segments_needing_identification:
+                                        try:
+                                            start_ms = int(segment.start * 1000)
+                                            end_ms = int(segment.end * 1000)
+                                            segment_audio = full_audio[start_ms:end_ms]
+
+                                            # Convert to WAV bytes
+                                            buffer = io.BytesIO()
+                                            segment_audio.export(buffer, format='wav')
+                                            audio_bytes = buffer.getvalue()
+                                            audio_bytes_list.append(audio_bytes)
+                                            valid_segments.append(segment)
+                                        except Exception as e:
+                                            print(f"Error extracting audio for segment {segment.id}: {e}", uid, session_id)
+
+                                    # Batch identify speakers
+                                    if audio_bytes_list:
+                                        batch_results = speaker_service.identify_speakers_batch(
+                                            user_id=uid,
+                                            audio_data_list=audio_bytes_list,
+                                            top_k=1,
+                                            include_shared=True,
+                                            cached_shared_speakers=cached_shared_speakers
+                                        )
+
+                                        # Process batch results
+                                        for i, (segment, matches) in enumerate(zip(valid_segments, batch_results)):
+                                            if matches and len(matches) > 0:
+                                                match = matches[0]
+                                                identified_name = match['speaker_name']
+                                                identified_person_id = match['speaker_id']
+
+                                                # Cache the result
+                                                speaker_voice_cache[segment.speaker_id] = (
+                                                    identified_name,
+                                                    identified_person_id,
+                                                    current_time
+                                                )
+
+                                                # Send suggestion event
+                                                _send_message_event(
+                                                    SpeakerLabelSuggestionEvent(
+                                                        speaker_id=segment.speaker_id,
+                                                        person_id=identified_person_id,
+                                                        person_name=identified_name,
+                                                        segment_id=segment.id,
+                                                    )
+                                                )
+                                                suggested_segments.add(segment.id)
+                                                speaker_to_person_map[segment.speaker_id] = (identified_person_id, identified_name)
+
+                                    # Clean up temp file
+                                    if os.path.exists(audio_file_path):
+                                        try:
+                                            os.remove(audio_file_path)
+                                        except Exception:
+                                            pass
+
+                                except Exception as e:
+                                    print(f"Batch voice identification error: {e}", uid, session_id)
+
+                    except Exception as e:
+                        print(f"Speaker identification error: {e}", uid, session_id)
+
+                # Text-based detection for segments that still need identification
+                for segment in segments_needing_identification:
+                    if segment.id in suggested_segments:
+                        continue
+                    
                     detected_name = detect_speaker_from_text(segment.text)
                     if detected_name:
                         person = user_db.get_person_by_name(uid, detected_name)
