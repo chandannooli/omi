@@ -204,8 +204,28 @@ def get_conversations(
     # Limits
     conversations_ref = conversations_ref.limit(limit).offset(offset)
 
-    conversations = [doc.to_dict() for doc in conversations_ref.stream()]
-    return conversations
+    try:
+        conversations = [doc.to_dict() for doc in conversations_ref.stream()]
+        return conversations
+    except Exception as e:
+        # Handle Firestore index errors with helpful message
+        error_msg = str(e)
+        if 'index' in error_msg.lower() or '400' in error_msg:
+            print(f"\n{'='*80}")
+            print("FIRESTORE INDEX REQUIRED")
+            print(f"{'='*80}")
+            print(f"Error: {error_msg}")
+            print("\nYour Firestore query requires a composite index.")
+            print("Firestore should have provided a link in the error above to create it automatically.")
+            print("\nOR manually create the index in Firebase Console:")
+            print(f"  Collection: users/{uid}/conversations")
+            print("  Fields indexed:")
+            print("    - discarded: Ascending")
+            if statuses:
+                print("    - status: Ascending")
+            print("    - created_at: Descending")
+            print(f"\n{'='*80}\n")
+        raise
 
 
 def update_conversation(uid: str, conversation_id: str, update_data: dict):

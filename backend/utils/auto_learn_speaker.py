@@ -82,25 +82,26 @@ def auto_learn_from_segment(
     
     # Use lock to prevent concurrent enrollments for same person
     lock = _get_enrollment_lock(uid, detected_name)
-    
-    if not lock.acquire(blocking=False):
-        # Another thread is already enrolling this person
-        logger.info(f"Enrollment already in progress for {detected_name}, skipping")
+
+    # Block and wait for any in-progress enrollment to complete (max 10 seconds)
+    acquired = lock.acquire(blocking=True, timeout=10)
+    if not acquired:
+        logger.warning(f"Timeout waiting for enrollment lock for {detected_name}, skipping")
         return AutoLearnResult(
             success=False,
-            error="Enrollment already in progress"
+            error="Enrollment lock timeout"
         )
-    
+
     try:
         logger.info(f"Auto-learning speaker: {detected_name} for user {uid}")
-        
-        # 1. Check for existing person
+
+        # 1. Check for existing person (AFTER acquiring lock to avoid race conditions)
         person = user_db.get_person_by_name(uid, detected_name)
         is_new_person = False
-        
+
         if person:
             person_id = person['id']
-            
+
             # Already enrolled - skip
             if person.get('speaker_enrolled', False):
                 logger.info(f"Person {detected_name} already enrolled, skipping auto-learn")
@@ -112,16 +113,24 @@ def auto_learn_from_segment(
                     error="Already enrolled"
                 )
         else:
-            # Create new person
-            person_id = str(uuid.uuid4())
-            user_db.create_person(uid, {
-                'id': person_id,
-                'name': detected_name,
-                'speaker_enrolled': False,
-                'created_at': datetime.now(timezone.utc)
-            })
-            is_new_person = True
-            logger.info(f"Created new person: {detected_name} ({person_id})")
+            # Double-check before creating (race condition protection)
+            # Another thread might have created it between lock acquisition and this check
+            person = user_db.get_person_by_name(uid, detected_name)
+            if person:
+                logger.info(f"Person {detected_name} was created by another thread, using existing")
+                person_id = person['id']
+                is_new_person = False
+            else:
+                # Create new person
+                person_id = str(uuid.uuid4())
+                user_db.create_person(uid, {
+                    'id': person_id,
+                    'name': detected_name,
+                    'speaker_enrolled': False,
+                    'created_at': datetime.now(timezone.utc)
+                })
+                is_new_person = True
+                logger.info(f"Created new person: {detected_name} ({person_id})")
         
         # 2. Validate audio
         if not audio_data or len(audio_data) < 1000:
@@ -190,25 +199,26 @@ def should_auto_learn(
 ) -> Tuple[bool, Optional[str]]:
     """
     Decide if we should auto-learn this speaker
-    
+
     Args:
         uid: User ID
         detected_name: Detected speaker name
         audio_duration_seconds: Length of audio segment
         min_duration: Minimum seconds needed for good embedding
-    
+
     Returns:
         (should_learn: bool, reason: str or None)
     """
-    
+
     # Check audio duration
     if audio_duration_seconds < min_duration:
         return False, f"Audio too short ({audio_duration_seconds:.1f}s < {min_duration}s)"
-    
+
     # Check if already enrolled
+    # Note: This is a quick pre-check; the main enrollment function does a more thorough check with locking
     person = user_db.get_person_by_name(uid, detected_name)
     if person and person.get('speaker_enrolled'):
         return False, "Already enrolled"
-    
+
     return True, None
 

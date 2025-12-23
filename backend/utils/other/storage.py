@@ -303,30 +303,40 @@ def list_audio_chunks(uid: str, conversation_id: str) -> List[dict]:
     Returns:
         List of dicts with chunk info: {'timestamp': float, 'path': str, 'size': int}
     """
-    bucket = storage_client.bucket(private_cloud_sync_bucket)
-    prefix = f'chunks/{uid}/{conversation_id}/'
-    blobs = bucket.list_blobs(prefix=prefix)
+    try:
+        bucket = storage_client.bucket(private_cloud_sync_bucket)
+        prefix = f'chunks/{uid}/{conversation_id}/'
+        blobs = bucket.list_blobs(prefix=prefix)
 
-    chunks = []
-    for blob in blobs:
-        # Extract timestamp from filename (e.g., '1234567890.123.bin' or '1234567890.123.enc')
-        filename = blob.name.split('/')[-1]
-        if filename.endswith('.bin') or filename.endswith('.enc'):
-            try:
-                # Remove extension (.bin or .enc)
-                timestamp_str = filename.rsplit('.', 1)[0]
-                timestamp = float(timestamp_str)
-                chunks.append(
-                    {
-                        'timestamp': timestamp,
-                        'path': blob.name,
-                        'size': blob.size,
-                    }
-                )
-            except ValueError:
-                continue
+        chunks = []
+        for blob in blobs:
+            # Extract timestamp from filename (e.g., '1234567890.123.bin' or '1234567890.123.enc')
+            filename = blob.name.split('/')[-1]
+            if filename.endswith('.bin') or filename.endswith('.enc'):
+                try:
+                    # Remove extension (.bin or .enc)
+                    timestamp_str = filename.rsplit('.', 1)[0]
+                    timestamp = float(timestamp_str)
+                    chunks.append(
+                        {
+                            'timestamp': timestamp,
+                            'path': blob.name,
+                            'size': blob.size,
+                        }
+                    )
+                except ValueError:
+                    continue
 
-    return sorted(chunks, key=lambda x: x['timestamp'])
+        return sorted(chunks, key=lambda x: x['timestamp'])
+    except Exception as e:
+        # Handle permission errors gracefully
+        if '403' in str(e) or 'storage.objects.list' in str(e):
+            print(f"WARNING: Cloud Storage permission error for list_audio_chunks: {e}")
+            print(f"To fix: Grant 'Storage Object Viewer' role to your service account for bucket '{private_cloud_sync_bucket}'")
+            print("See: https://cloud.google.com/storage/docs/access-control/iam-roles")
+        else:
+            print(f"Error listing audio chunks for {uid}/{conversation_id}: {e}")
+        return []
 
 
 def delete_conversation_audio_files(uid: str, conversation_id: str) -> None:

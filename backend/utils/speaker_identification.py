@@ -245,6 +245,8 @@ class SpeakerIdentificationService:
             logger.error("PINECONE_API_KEY not set - Pinecone operations will fail")
             logger.error(f"All env vars: {list(os.environ.keys())[:20]}...")  # Show first 20 for debugging
         self.pinecone_environment = os.getenv('PINECONE_ENVIRONMENT', 'us-east-1')
+        # IMPORTANT: Speaker embeddings use PINECONE_INDEX_NAME (192-dim from SpeechBrain)
+        # Conversation/memory embeddings use PINECONE_CONVERSATIONS_INDEX_NAME (3072-dim from OpenAI)
         self.index_name = os.getenv('PINECONE_INDEX_NAME', 'speaker-embeddings')
         # SpeechBrain ECAPA-TDNN produces 192-dimensional embeddings
         self.embedding_dim = 192

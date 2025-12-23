@@ -11,7 +11,11 @@ from utils.llm.clients import embeddings
 
 if os.getenv('PINECONE_API_KEY') is not None:
     pc = Pinecone(api_key=os.getenv('PINECONE_API_KEY', ''))
-    index = pc.Index(os.getenv('PINECONE_INDEX_NAME', ''))
+    # Use separate index for conversations/memories (not speaker embeddings)
+    # Speaker embeddings use PINECONE_INDEX_NAME (192-dim)
+    # Conversation embeddings use PINECONE_CONVERSATIONS_INDEX_NAME (3072-dim)
+    conversations_index_name = os.getenv('PINECONE_CONVERSATIONS_INDEX_NAME', os.getenv('PINECONE_INDEX_NAME', ''))
+    index = pc.Index(conversations_index_name)
 else:
     index = None
 
