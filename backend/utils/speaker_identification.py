@@ -175,7 +175,7 @@ def detect_speaker_from_text(text: str) -> Optional[str]:
                 if name.isascii():
                     return name.capitalize()
                 return name
-    
+
     # Fallback: catch-all pattern for "My name is X" with ANY Unicode name
     # This handles code-switching like "My name is मधु"
     fallback_patterns = [
@@ -186,13 +186,22 @@ def detect_speaker_from_text(text: str) -> Optional[str]:
         match = re.search(pattern, text, re.UNICODE | re.IGNORECASE)
         if match:
             name = match.group(1).strip('.,!?')
-            # Filter out common non-name words
-            non_names = {'the', 'a', 'an', 'is', 'are', 'was', 'and', 'or', 'not', 'here', 'there', 'going', 'to'}
+            # Filter out common non-name words (adjectives, adverbs, verbs, etc.)
+            non_names = {
+                'the', 'a', 'an', 'is', 'are', 'was', 'and', 'or', 'not', 'here', 'there', 'going', 'to',
+                'very', 'so', 'really', 'quite', 'just', 'excited', 'happy', 'glad', 'pleased', 'nice',
+                'good', 'great', 'fine', 'okay', 'well', 'sure', 'yes', 'no', 'maybe', 'also', 'too',
+                'from', 'with', 'about', 'like', 'such', 'being', 'having', 'doing', 'going', 'coming'
+            }
             if name.lower() not in non_names and len(name) >= 2:
+                # For ASCII names, require first letter to be uppercase (proper noun)
                 if name.isascii():
-                    return name.capitalize()
-                return name
-    
+                    if name[0].isupper():
+                        return name
+                else:
+                    # Non-ASCII names (Unicode) are returned as-is
+                    return name
+
     return None
 
 
