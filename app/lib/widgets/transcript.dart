@@ -142,6 +142,12 @@ class _TranscriptWidgetState extends State<TranscriptWidget> {
   void didUpdateWidget(TranscriptWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
 
+    // Clear person cache when segments change (new people may have been created)
+    if (widget.segments.length != oldWidget.segments.length ||
+        widget.segments.any((s) => s.personId != null && !_personCache.containsKey(s.personId))) {
+      _personCache.clear();
+    }
+
     // Reinitialize keys if segment count changed
     if (widget.segments.length != oldWidget.segments.length) {
       _initializeSegmentKeys();

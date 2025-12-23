@@ -447,6 +447,10 @@ def process_conversation(
     people = []
     if person_ids:
         people_data = users_db.get_people_by_ids(uid, list(set(person_ids)))
+        # Ensure updated_at is set for Person model validation
+        for p in people_data:
+            if 'updated_at' not in p or p['updated_at'] is None:
+                p['updated_at'] = p.get('created_at', datetime.now(timezone.utc))
         people = [Person(**p) for p in people_data]
 
     structured, discarded = _get_structured(uid, language_code, conversation, force_process, people=people)

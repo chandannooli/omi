@@ -71,9 +71,13 @@ SPEAKER_IDENTIFICATION_PATTERNS = {
     'el': [  # Greek
         r"\b(Είμαι|είμαι|Με λένε|με λένε|Το όνομά μου είναι|το όνομά μου είναι)\s+([\u0370-\u03ff\u1f00-\u1fff]+)\b",
     ],
-    'en': [  # English
-        r"\b(I am|I'm|i am|i'm|My name is|my name is)\s+([A-Z][a-zA-Z]*)\b",
-        r"\b([A-Z][a-zA-Z]*)\s+is my name\b",
+    'en': [  # English - case insensitive for names, supports Unicode names
+        r"\b(?:I am|I'm|i am|i'm|My name is|my name is)\s+(\w{2,})\b",
+        r"\b(\w{2,})\s+is my name\b",
+        # Handle "I'm called X" and "call me X"
+        r"\b(?:I'm called|i'm called|call me|Call me)\s+(\w{2,})\b",
+        # Handle greetings like "Hi, I'm X" or "Hello, my name is X"
+        r"\b(?:Hi,?\s*I'm|Hello,?\s*I'm|Hey,?\s*I'm)\s+(\w{2,})\b",
     ],
     'es': [  # Spanish
         r"\b(soy|Soy|me llamo|Me llamo|mi nombre es|Mi nombre es)\s+([A-Z][a-zA-Z]*)\b",
@@ -161,12 +165,34 @@ for lang_patterns in SPEAKER_IDENTIFICATION_PATTERNS.values():
 
 
 def detect_speaker_from_text(text: str) -> Optional[str]:
+    # First try language-specific patterns
     for pattern in patterns_to_check:
-        match = re.search(pattern, text)
+        match = re.search(pattern, text, re.UNICODE)
         if match:
             name = match.groups()[-1]
             if name and len(name) >= 2:
-                return name.capitalize()
+                # Capitalize only if it's ASCII, otherwise return as-is
+                if name.isascii():
+                    return name.capitalize()
+                return name
+    
+    # Fallback: catch-all pattern for "My name is X" with ANY Unicode name
+    # This handles code-switching like "My name is मधु"
+    fallback_patterns = [
+        r"(?:my name is|My name is|i am|I am|i'm|I'm)\s+(\S+)",
+        r"(?:मेरा नाम है|मैं हूँ)\s+(\S+)",  # Hindi
+    ]
+    for pattern in fallback_patterns:
+        match = re.search(pattern, text, re.UNICODE | re.IGNORECASE)
+        if match:
+            name = match.group(1).strip('.,!?')
+            # Filter out common non-name words
+            non_names = {'the', 'a', 'an', 'is', 'are', 'was', 'and', 'or', 'not', 'here', 'there', 'going', 'to'}
+            if name.lower() not in non_names and len(name) >= 2:
+                if name.isascii():
+                    return name.capitalize()
+                return name
+    
     return None
 
 
@@ -582,6 +608,36 @@ class SpeakerIdentificationService:
         except Exception as e:
             logger.error(f"Failed to identify speaker: {e}", exc_info=True)
             return []
+
+    def get_speaker_embedding(
+        self,
+        user_id: str,
+        speaker_id: str
+    ) -> Optional[List[float]]:
+        """
+        Fetch embedding vector for a speaker from Pinecone.
+        
+        Args:
+            user_id: User ID (namespace)
+            speaker_id: Speaker ID to fetch
+            
+        Returns:
+            Embedding vector as list of floats, or None if not found
+        """
+        if not self.enabled or self._index is None:
+            return None
+        
+        try:
+            result = self._index.fetch(
+                ids=[speaker_id],
+                namespace=user_id
+            )
+            if result and speaker_id in result.vectors:
+                return result.vectors[speaker_id].values
+            return None
+        except Exception as e:
+            logger.error(f"Failed to fetch embedding for speaker {speaker_id}: {e}")
+            return None
 
     def identify_speakers_batch(
         self,

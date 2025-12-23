@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import struct
 import time
@@ -66,6 +67,7 @@ from utils.other.task import safe_create_task
 from utils.pusher import connect_to_trigger_pusher
 from utils.speaker_identification import detect_speaker_from_text, get_speaker_service
 from utils.auto_learn_speaker import auto_learn_from_segment, should_auto_learn
+from database.users import get_enrolled_people
 from utils.stt.streaming import (
     STTService,
     get_stt_service_for_language,
@@ -143,6 +145,124 @@ class AACDecoder:
         except Exception as e:
             print(f"[AAC] Decode error: {e}", self.uid, self.session_id)
             return b''
+
+
+def cosine_similarity(a: List[float], b: List[float]) -> float:
+    """Calculate cosine similarity between two vectors"""
+    import numpy as np
+    a_arr = np.array(a)
+    b_arr = np.array(b)
+    dot_product = np.dot(a_arr, b_arr)
+    norm_a = np.linalg.norm(a_arr)
+    norm_b = np.linalg.norm(b_arr)
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return float(dot_product / (norm_a * norm_b))
+
+
+async def preload_enrolled_speakers(
+    uid: str,
+    limit: int = 10
+) -> Dict[str, Dict]:
+    """
+    Preload user's enrolled speakers for fast matching
+    
+    Args:
+        uid: User ID
+        limit: Max speakers to preload
+    
+    Returns:
+        Dict of speaker_id -> {name, person_id, embedding}
+    """
+    logger = logging.getLogger(__name__)
+    
+    try:
+        speaker_service = get_speaker_service()
+        if not speaker_service.enabled:
+            logger.debug("Speaker service not enabled, skipping preload")
+            return {}
+        
+        try:
+            enrolled_people = get_enrolled_people(uid, limit=limit)
+        except Exception as index_error:
+            # Firestore index might be missing - this is non-critical
+            # Log warning but don't fail - preloading is optional optimization
+            if "index" in str(index_error).lower() or "FailedPrecondition" in str(type(index_error)):
+                logger.warning(
+                    f"Firestore index missing for preloading speakers (non-critical). "
+                    f"Create index at: {str(index_error).split('create it here: ')[-1] if 'create it here:' in str(index_error) else 'Firestore console'}. "
+                    f"Continuing without preloaded speakers - will use Pinecone queries instead."
+                )
+                return {}
+            else:
+                # Re-raise if it's not an index error
+                raise
+        
+        preloaded = {}
+        
+        for person in enrolled_people:
+            speaker_id = person.get('speaker_id')
+            if not speaker_id:
+                continue
+                
+            try:
+                # Fetch embedding from Pinecone
+                embedding = speaker_service.get_speaker_embedding(uid, speaker_id)
+                if embedding is not None:
+                    preloaded[speaker_id] = {
+                        'name': person['name'],
+                        'person_id': person['id'],
+                        'embedding': embedding
+                    }
+            except Exception as embed_error:
+                logger.warning(f"Failed to fetch embedding for speaker {speaker_id}: {embed_error}")
+                continue  # Skip this speaker but continue with others
+        
+        logger.info(f"Preloaded {len(preloaded)} speakers for user {uid}")
+        return preloaded
+    except Exception as e:
+        logger.error(f"Failed to preload enrolled speakers: {e}", exc_info=True)
+        return {}
+
+
+def identify_with_preloaded(
+    preloaded_speakers: Dict[str, Dict],
+    audio_embedding: List[float],
+    threshold: float = 0.85
+) -> Optional[Dict]:
+    """
+    Fast identification using preloaded embeddings
+    
+    Args:
+        preloaded_speakers: Dict from preload_enrolled_speakers()
+        audio_embedding: Embedding of current audio segment
+        threshold: Similarity threshold
+    
+    Returns:
+        Matched speaker info or None
+    """
+    if not preloaded_speakers or not audio_embedding:
+        return None
+    
+    best_match = None
+    best_score = 0.0
+    
+    for speaker_id, info in preloaded_speakers.items():
+        stored_embedding = info.get('embedding')
+        if not stored_embedding:
+            continue
+            
+        score = cosine_similarity(audio_embedding, stored_embedding)
+        if score > best_score and score >= threshold:
+            best_score = score
+            best_match = {
+                'speaker_id': speaker_id,
+                'name': info['name'],
+                'person_id': info['person_id'],
+                'confidence': score
+            }
+    
+    return best_match
 
 
 async def _listen(
@@ -394,6 +514,16 @@ async def _listen(
         websocket_active = False
         await websocket.close(code=1008, reason="Bad user")
         return
+
+    # Preload enrolled speakers for fast matching during conversation
+    preloaded_speakers: Dict[str, Dict] = {}
+    try:
+        preloaded_speakers = await preload_enrolled_speakers(uid, limit=10)
+        if preloaded_speakers:
+            print(f"Preloaded {len(preloaded_speakers)} enrolled speakers for user {uid}", session_id)
+    except Exception as e:
+        print(f"Failed to preload enrolled speakers: {e}", uid, session_id)
+        # Continue without preloaded speakers - will fall back to Pinecone queries
 
     # Create or get conversation ID early for audio chunk storage
     private_cloud_sync_enabled = user_db.get_user_private_cloud_sync_enabled(uid)
@@ -1233,21 +1363,50 @@ async def _listen(
 
                                     # Batch identify speakers
                                     if audio_bytes_list:
-                                        batch_results = speaker_service.identify_speakers_batch(
+                                        # Process each segment: try preloaded first, then fall back to Pinecone
+                                        for i, (segment, audio_bytes) in enumerate(zip(valid_segments, audio_bytes_list)):
+                                            identified_name = None
+                                            identified_person_id = None
+                                            match_source = None
+                                            
+                                            # 1. Try preloaded speakers first (fastest, no network)
+                                            if preloaded_speakers:
+                                                try:
+                                                    segment_embedding = speaker_service.extract_embedding(audio_bytes)
+                                                    if segment_embedding is not None:
+                                                        match = identify_with_preloaded(
+                                                            preloaded_speakers,
+                                                            segment_embedding.tolist(),
+                                                            threshold=speaker_service.similarity_threshold
+                                                        )
+                                                        if match:
+                                                            identified_name = match['name']
+                                                            identified_person_id = match['person_id']
+                                                            match_source = 'preloaded'
+                                                            print(f"Matched speaker using preloaded cache: {identified_name} (confidence: {match['confidence']:.3f})", uid, session_id)
+                                                except Exception as e:
+                                                    print(f"Error in preloaded identification: {e}", uid, session_id)
+                                            
+                                            # 2. Fall back to Pinecone query if preloaded didn't match
+                                            if not identified_name:
+                                                try:
+                                                    matches = speaker_service.identify_speaker(
                                             user_id=uid,
-                                            audio_data_list=audio_bytes_list,
+                                                        audio_data=audio_bytes,
                                             top_k=1,
                                             include_shared=True,
                                             cached_shared_speakers=cached_shared_speakers
                                         )
-
-                                        # Process batch results
-                                        for i, (segment, matches) in enumerate(zip(valid_segments, batch_results)):
                                             if matches and len(matches) > 0:
                                                 match = matches[0]
                                                 identified_name = match['speaker_name']
                                                 identified_person_id = match['speaker_id']
+                                                        match_source = 'pinecone'
+                                                except Exception as e:
+                                                    print(f"Error in Pinecone identification: {e}", uid, session_id)
 
+                                            # 3. Process result if match found
+                                            if identified_name and identified_person_id:
                                                 # Cache the result (both session and conversation level)
                                                 speaker_voice_cache[segment.speaker_id] = (
                                                     identified_name,
@@ -1262,8 +1421,8 @@ async def _listen(
                                                         identified_name,
                                                         identified_person_id,
                                                         current_time,
-                                                        'voice_match'
-                                                    )
+                                                        match_source or 'voice_match'
+                                                )
 
                                                 # Send suggestion event
                                                 _send_message_event(
@@ -1288,6 +1447,8 @@ async def _listen(
                                     print(f"Batch voice identification error: {e}", uid, session_id)
 
                     except Exception as e:
+                        # Only log if it's not a bucket configuration issue (avoid spam)
+                        if "bucket" not in str(e).lower():
                         print(f"Speaker identification error: {e}", uid, session_id)
 
                 # Text-based detection for segments that still need identification
@@ -1302,16 +1463,23 @@ async def _listen(
                         if audio_file_path_for_text_detection and os.path.exists(audio_file_path_for_text_detection):
                             full_audio_for_text_detection = PydubAudioSegment.from_wav(audio_file_path_for_text_detection)
                     except Exception as e:
-                        print(f"Could not load audio for text detection auto-learn: {e}", uid, session_id)
+                        # Only log if it's not a bucket configuration issue (avoid spam)
+                        if "bucket" not in str(e).lower():
+                            print(f"Could not load audio for text detection auto-learn: {e}", uid, session_id)
                 
                 for segment in segments_needing_identification:
                     if segment.id in suggested_segments:
                         continue
                     
                     detected_name = detect_speaker_from_text(segment.text)
+                    # Debug: log text detection results
+                    if 'name is' in segment.text.lower() or 'i am' in segment.text.lower():
+                        print(f"TEXT DETECTION: '{segment.text[:80]}...' -> detected: {detected_name}", uid, session_id)
                     if detected_name:
                         person = user_db.get_person_by_name(uid, detected_name)
                         person_id = person['id'] if person else ''
+                        
+                        print(f"SENDING SPEAKER SUGGESTION: speaker_id={segment.speaker_id}, name={detected_name}, person_id={person_id}", uid, session_id)
                         
                         # Send suggestion event (existing behavior)
                         _send_message_event(

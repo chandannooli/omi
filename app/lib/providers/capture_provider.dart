@@ -1313,19 +1313,29 @@ class CaptureProvider extends ChangeNotifier
   }
 
   void _handleSpeakerLabelSuggestionEvent(SpeakerLabelSuggestionEvent event) {
+    debugPrint('🎤 RECEIVED SPEAKER SUGGESTION: speakerId=${event.speakerId}, name=${event.personName}, segmentId=${event.segmentId}');
+    debugPrint('🎤 Current segments count: ${segments.length}, segment IDs: ${segments.map((s) => s.id).toList()}');
+    
     // Tagging
     if (taggingSegmentIds.contains(event.segmentId)) {
+      debugPrint('🎤 SKIPPED: segment is being tagged');
       return;
     }
     // If segment already exists, check if it's assigned. If so, ignore suggestion.
     var segment = segments.firstWhereOrNull((s) => s.id == event.segmentId);
+    debugPrint('🎤 Found segment: ${segment != null}, personId: ${segment?.personId}, isUser: ${segment?.isUser}');
     if (segment != null && segment.id.isNotEmpty && (segment.personId != null || segment.isUser)) {
+      debugPrint('🎤 SKIPPED: segment already assigned');
       return;
     }
 
     // Auto-accept if enabled for new person suggestions
     if (SharedPreferencesUtil().autoCreateSpeakersEnabled) {
-      assignSpeakerToConversation(event.speakerId, event.personId, event.personName, [event.segmentId]);
+      debugPrint('🎤 Auto-accept enabled, calling assignSpeakerToConversation');
+      // Use await and wrap in async to ensure proper execution
+      Future.microtask(() async {
+        await assignSpeakerToConversation(event.speakerId, event.personId, event.personName, [event.segmentId]);
+      });
     } else {
       // Otherwise, store suggestion to be displayed.
       suggestionsBySegmentId[event.segmentId] = event;
@@ -1335,6 +1345,7 @@ class CaptureProvider extends ChangeNotifier
 
   Future<void> assignSpeakerToConversation(
       int speakerId, String personId, String personName, List<String> segmentIds) async {
+    debugPrint('🎤 assignSpeakerToConversation: speakerId=$speakerId, personId=$personId, personName=$personName');
     if (segmentIds.isEmpty) return;
 
     taggingSegmentIds = List.from(segmentIds);
@@ -1345,9 +1356,13 @@ class CaptureProvider extends ChangeNotifier
 
       // Create person if new
       if (finalPersonId.isEmpty) {
+        debugPrint('🎤 Creating new person: $personName');
         Person? newPerson = await peopleProvider?.createPersonProvider(personName);
         if (newPerson != null) {
           finalPersonId = newPerson.id;
+          debugPrint('🎤 Created person with ID: $finalPersonId');
+        } else {
+          debugPrint('🎤 FAILED to create person');
         }
       }
 
@@ -1356,13 +1371,17 @@ class CaptureProvider extends ChangeNotifier
 
       final isAssigningToUser = finalPersonId == 'user';
 
-      // Update local state for all segments with this speakerId
+      // Update local state for all segments with this speakerId (not just segmentIds)
+      // This handles timing issues where segments may arrive after suggestions
+      int updatedCount = 0;
       for (var segment in segments) {
-        if (segmentIds.contains(segment.id)) {
+        if (segment.speakerId == speakerId && !segment.isUser && segment.personId == null) {
           segment.isUser = isAssigningToUser;
           segment.personId = isAssigningToUser ? null : finalPersonId;
+          updatedCount++;
         }
       }
+      debugPrint('🎤 Updated $updatedCount segments with speakerId=$speakerId to personId=$finalPersonId');
 
       // Persist change
       await assignBulkConversationTranscriptSegments(
@@ -1386,6 +1405,9 @@ class CaptureProvider extends ChangeNotifier
 
       // Remove all suggestions for this speakerId
       suggestionsBySegmentId.removeWhere((key, value) => value.speakerId == speakerId);
+      
+      // Force refresh segments list to trigger widget rebuild
+      segments = List.from(segments);
     } finally {
       taggingSegmentIds = [];
       notifyListeners();

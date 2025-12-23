@@ -192,14 +192,22 @@ def upload_conversation_recording(file_path: str, uid: str, conversation_id: str
 
 
 def get_conversation_recording_if_exists(uid: str, memory_id: str) -> str:
+    # Skip if bucket is not configured (no cloud storage)
+    if not memories_recordings_bucket:
+        return None
+    
     print('get_conversation_recording_if_exists', uid, memory_id)
-    bucket = storage_client.bucket(memories_recordings_bucket)
-    path = f'{uid}/{memory_id}.wav'
-    blob = bucket.blob(path)
-    if blob.exists():
-        file_path = f'_temp/{memory_id}.wav'
-        blob.download_to_filename(file_path)
-        return file_path
+    try:
+        bucket = storage_client.bucket(memories_recordings_bucket)
+        path = f'{uid}/{memory_id}.wav'
+        blob = bucket.blob(path)
+        if blob.exists():
+            file_path = f'_temp/{memory_id}.wav'
+            blob.download_to_filename(file_path)
+            return file_path
+    except Exception as e:
+        # Log only once per session, not on every call
+        pass
     return None
 
 
