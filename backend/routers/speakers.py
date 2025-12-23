@@ -7,6 +7,7 @@ using voice embeddings for identification across conversations.
 
 import os
 import logging
+import uuid
 from typing import Optional
 
 from fastapi import APIRouter, UploadFile, Depends, HTTPException, File, Form
@@ -16,6 +17,8 @@ from utils.other import endpoints as auth
 from utils.speaker_identification import get_speaker_service
 from database import conversations as conversation_db
 from database import speaker_shares as speaker_shares_db
+from database import users as user_db
+from database._client import db
 from utils.other.storage import get_conversation_recording_if_exists
 
 logger = logging.getLogger(__name__)
@@ -100,6 +103,66 @@ class ShareListItem(BaseModel):
     revoked: bool
 
 
+class EnrollPersonResponse(BaseModel):
+    """Response model for person-linked speaker enrollment."""
+    success: bool
+    person_id: str
+    speaker_id: str
+    name: str
+    is_new_person: bool
+    message: str
+
+
+class UnenrollSpeakerResponse(BaseModel):
+    """Response model for speaker unenrollment."""
+    success: bool
+    person_id: str
+    speaker_id: str
+    message: str
+
+
+# ==================================================================================
+# Helper Functions
+# ==================================================================================
+
+
+def validate_audio_file(file: UploadFile) -> bytes:
+    """
+    Validate and read audio file.
+
+    Args:
+        file: Uploaded audio file
+
+    Returns:
+        Audio data as bytes
+
+    Raises:
+        HTTPException: If file is invalid or too small
+    """
+    allowed_types = ['audio/wav', 'audio/mpeg', 'audio/mp3', 'audio/x-wav', 'audio/wave']
+
+    if file.content_type and file.content_type not in allowed_types:
+        # Also check file extension as fallback
+        filename = file.filename or ""
+        if not any(filename.lower().endswith(ext) for ext in ['.wav', '.mp3', '.mpeg']):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid audio type: {file.content_type}. Supported: WAV, MP3"
+            )
+
+    # Read audio data
+    file.file.seek(0)  # Reset file pointer
+    audio_data = file.file.read()
+
+    if len(audio_data) < 1000:  # Minimum ~1KB
+        raise HTTPException(
+            status_code=400,
+            detail="Audio file too small. Please provide at least 3 seconds of clear speech."
+        )
+
+    return audio_data
+
+
 # ==================================================================================
 # Speaker Enrollment Endpoints
 # ==================================================================================
@@ -145,7 +208,8 @@ async def enroll_speaker(
 
     try:
         # Validate file type
-        if not file.filename.endswith('.wav'):
+        filename = file.filename or ""
+        if not filename.endswith('.wav'):
             raise HTTPException(
                 status_code=400,
                 detail="Invalid file format. Only WAV files are supported."
@@ -194,6 +258,181 @@ async def enroll_speaker(
         )
 
 
+@router.post('/v1/speakers/enroll-person', response_model=EnrollPersonResponse, status_code=201, tags=['speakers'])
+async def enroll_person_speaker(
+    name: str = Form(..., description="Name of the person/speaker"),
+    audio_file: UploadFile = File(..., description="Audio file containing speaker's voice (WAV/MP3)"),
+    person_id: Optional[str] = Form(None, description="Optional: Link to existing person ID"),
+    uid: str = Depends(auth.get_current_user_uid)
+):
+    """
+    Enroll speaker voice and link to Firestore person.
+
+    This endpoint creates or links a voice profile to a person record:
+    1. If person_id provided: Links voice to that person
+    2. If no person_id: Creates new person or finds existing by name
+    3. Enrolls voice in Pinecone with person_id
+    4. Updates person record with speaker_id
+
+    Flow:
+    - Validates audio file format and size
+    - Checks for existing enrollment conflicts
+    - Enrolls voice profile in Pinecone
+    - Links to person in Firestore
+    - Returns both person_id and speaker_id
+
+    Args:
+        name: Name of the speaker/person
+        audio_file: Audio file (WAV/MP3 format, 3+ seconds recommended)
+        person_id: Optional existing person ID to link to
+        uid: User ID (automatically extracted from authentication)
+
+    Returns:
+        EnrollPersonResponse with person_id, speaker_id, and success confirmation
+
+    Raises:
+        HTTPException:
+            - 400: Invalid audio format or missing name
+            - 404: person_id provided but not found
+            - 409: Person already has enrolled voice profile
+            - 503: Speaker identification service disabled
+            - 500: Enrollment failed
+    """
+    speaker_service = get_speaker_service()
+
+    # Check if service is enabled
+    if not speaker_service.enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Speaker identification service is not enabled. "
+                   "Please set ENABLE_SPEAKER_IDENTIFICATION=true in environment variables."
+        )
+
+    try:
+        # Validate audio file
+        audio_data = validate_audio_file(audio_file)
+
+        person = None
+        is_new_person = False
+
+        # Step 1: Handle person record
+        if person_id:
+            # Person ID provided - verify it exists
+            person = user_db.get_person(uid, person_id)
+            if not person:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Person with ID '{person_id}' not found"
+                )
+
+            # Check if already enrolled - allow re-enrollment if person_id explicitly provided
+            if person.get('speaker_enrolled'):
+                # If person_id was explicitly provided, allow re-enrollment (overwrite)
+                logger.info(f"Person '{person.get('name')}' already enrolled. Re-enrolling with new embeddings...")
+                # Delete old speaker from Pinecone if exists
+                old_speaker_id = person.get('speaker_id')
+                if old_speaker_id:
+                    try:
+                        speaker_service.delete_speaker(uid, old_speaker_id)
+                        logger.info(f"Deleted old speaker profile {old_speaker_id}")
+                    except Exception as e:
+                        logger.warning(f"Could not delete old speaker profile: {e}")
+                # Continue to re-enroll
+        else:
+            # No person_id provided - check if person with name exists
+            person = user_db.get_person_by_name(uid, name)
+
+            if person:
+                # Person exists
+                person_id = person['id']
+
+                # Check if already enrolled
+                if person.get('speaker_enrolled'):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Person '{name}' already has an enrolled voice profile. "
+                               f"Use person_id '{person_id}' or unenroll first."
+                    )
+            else:
+                # Create new person
+                person_id = str(uuid.uuid4())
+                person_data = {
+                    'id': person_id,
+                    'name': name
+                }
+                person = user_db.create_person(uid, person_data)
+                is_new_person = True
+                logger.info(f"Created new person '{name}' ({person_id}) for user {uid}")
+
+        # Ensure person_id is set (should always be true by this point)
+        if not person_id:
+            raise HTTPException(
+                status_code=500,
+                detail="Internal error: person_id not set"
+            )
+
+        # Step 2: Enroll voice in Pinecone
+        speaker_id = speaker_service.enroll_speaker(
+            user_id=uid,
+            speaker_name=name,
+            audio_data=audio_data,
+            person_id=person_id,
+            enrollment_method='manual'
+        )
+
+        if not speaker_id:
+            # Check backend logs for the actual error
+            logger.error("Speaker enrollment returned None - check logs for details")
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to enroll voice profile. Check backend logs for details. Common issues: PINECONE_API_KEY missing, audio format issues, or embedding extraction failed."
+            )
+
+        logger.info(f"Successfully enrolled speaker '{name}' ({speaker_id}) for user {uid}")
+
+        # Step 3: Update person with speaker_id
+        success = user_db.update_person_speaker_profile(
+            uid=uid,
+            person_id=person_id,
+            speaker_id=speaker_id,
+            enrollment_method='manual'
+        )
+
+        if not success:
+            # Rollback: Try to delete the speaker from Pinecone
+            logger.error(f"Failed to update person {person_id} with speaker_id. Attempting rollback.")
+            try:
+                speaker_service.delete_speaker(uid, speaker_id)
+                logger.info(f"Rolled back speaker enrollment {speaker_id}")
+            except Exception as rollback_error:
+                logger.error(f"Rollback failed: {rollback_error}. Orphaned speaker_id: {speaker_id}")
+
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to link voice profile to person. speaker_id {speaker_id} may need cleanup."
+            )
+
+        logger.info(f"Successfully linked speaker {speaker_id} to person {person_id}")
+
+        return EnrollPersonResponse(
+            success=True,
+            person_id=person_id,
+            speaker_id=speaker_id,
+            name=name,
+            is_new_person=is_new_person,
+            message=f"Voice profile created and linked to {'new' if is_new_person else 'existing'} person '{name}'"
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error enrolling person-speaker: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal server error during person-speaker enrollment: {str(e)}"
+        )
+
+
 @router.post('/v1/speakers/identify', response_model=SpeakerIdentificationResponse, tags=['speakers'])
 async def identify_speaker(
     file: UploadFile = File(..., description="Audio file to identify speaker from (WAV format)"),
@@ -226,7 +465,8 @@ async def identify_speaker(
 
     try:
         # Validate file type
-        if not file.filename.endswith('.wav'):
+        filename = file.filename or ""
+        if not filename.endswith('.wav'):
             raise HTTPException(
                 status_code=400,
                 detail="Invalid file format. Only WAV files are supported."
@@ -271,23 +511,36 @@ async def identify_speaker(
         )
 
 
-@router.delete('/v1/speakers/{speaker_id}', tags=['speakers'])
+@router.delete('/v1/speakers/{speaker_id}', response_model=UnenrollSpeakerResponse, tags=['speakers'])
 async def delete_speaker(
     speaker_id: str,
     uid: str = Depends(auth.get_current_user_uid)
 ):
     """
-    Delete an enrolled speaker.
+    Remove speaker voice profile while keeping person record.
+
+    This endpoint:
+    1. Deletes the voice embedding from Pinecone
+    2. Updates the person record to remove speaker link
+    3. Keeps the person record for future re-enrollment
+
+    Use cases:
+    - Remove voice profile but keep person in contacts
+    - Re-enroll with better audio sample
+    - Revoke voice access
 
     Args:
         speaker_id: ID of the speaker to delete
         uid: User ID (automatically extracted from authentication)
 
     Returns:
-        Success message
+        UnenrollSpeakerResponse with person_id and speaker_id
 
     Raises:
-        HTTPException: If deletion fails
+        HTTPException:
+            - 404: Speaker not found or person not found
+            - 503: Speaker identification service disabled
+            - 500: Deletion failed
     """
     speaker_service = get_speaker_service()
 
@@ -298,15 +551,48 @@ async def delete_speaker(
         )
 
     try:
+        # Find the person associated with this speaker
+        person = user_db.get_person_by_speaker_id(uid, speaker_id)
+
+        if not person:
+            logger.warning(f"Speaker {speaker_id} not linked to any person for user {uid}")
+            # Still try to delete from Pinecone in case of orphaned record
+            speaker_service.delete_speaker(uid, speaker_id)
+            raise HTTPException(
+                status_code=404,
+                detail=f"Speaker {speaker_id} not found or not linked to a person"
+            )
+
+        person_id = person['id']
+        person_name = person.get('name', 'Unknown')
+
+        # Delete speaker from Pinecone
         success = speaker_service.delete_speaker(uid, speaker_id)
 
         if not success:
             raise HTTPException(
                 status_code=500,
-                detail="Failed to delete speaker"
+                detail="Failed to delete speaker from voice database"
             )
 
-        return {"message": f"Successfully deleted speaker {speaker_id}"}
+        logger.info(f"Deleted speaker {speaker_id} from Pinecone for user {uid}")
+
+        # Update person record to remove speaker link
+        person_ref = db.collection('users').document(uid).collection('people').document(person_id)
+        person_ref.update({
+            'speaker_id': None,
+            'speaker_enrolled': False
+            # Keep enrollment_method and enrollment_date for history
+        })
+
+        logger.info(f"Updated person {person_id} to remove speaker link")
+
+        return UnenrollSpeakerResponse(
+            success=True,
+            person_id=person_id,
+            speaker_id=speaker_id,
+            message=f"Voice profile removed for '{person_name}'. Person record retained."
+        )
 
     except HTTPException:
         raise

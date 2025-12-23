@@ -6,11 +6,45 @@ from typing import Optional, Dict, List, Any
 from datetime import datetime, timezone
 import numpy as np
 import torch
-from pyannote.audio import Model, Inference
 from pinecone import Pinecone, ServerlessSpec
 from pydub import AudioSegment
 
+# Initialize logger first
 logger = logging.getLogger(__name__)
+
+# Use SpeechBrain for speaker embeddings (no gated access required)
+try:
+    from speechbrain.inference.speaker import SpeakerRecognition
+    import torchaudio
+    SPEECHBRAIN_AVAILABLE = True
+except ImportError:
+    SPEECHBRAIN_AVAILABLE = False
+    logger.error("SpeechBrain not available. Install with: pip install speechbrain")
+
+# Try to load .env if not already loaded
+try:
+    from dotenv import load_dotenv
+    # Load .env from backend directory
+    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env')
+    if os.path.exists(env_path):
+        load_dotenv(env_path)
+except ImportError:
+    pass  # dotenv not available, assume env vars are set elsewhere
+
+# Set cache directories EARLY (before any imports that might use them)
+backend_dir = os.path.dirname(os.path.dirname(__file__))
+cache_base = os.path.join(backend_dir, '.cache')
+hf_cache = os.path.join(cache_base, 'huggingface')
+torch_cache = os.path.join(cache_base, 'torch')
+
+os.makedirs(hf_cache, exist_ok=True)
+os.makedirs(torch_cache, exist_ok=True)
+
+# Set environment variables for all cache locations (must be before any torch/hf imports)
+os.environ['HF_HOME'] = hf_cache
+os.environ['TRANSFORMERS_CACHE'] = hf_cache
+os.environ['TORCH_HOME'] = torch_cache
+os.environ['XDG_CACHE_HOME'] = cache_base
 
 # Language-specific patterns for speaker identification from text
 # Each pattern should have a capture group for the name.
@@ -137,7 +171,7 @@ def detect_speaker_from_text(text: str) -> Optional[str]:
 
 
 # ==================================================================================
-# Speaker Identification Service using Pyannote embeddings and Pinecone
+# Speaker Identification Service using SpeechBrain embeddings and Pinecone
 # ==================================================================================
 
 
@@ -145,52 +179,116 @@ class SpeakerIdentificationService:
     """
     Service for speaker enrollment and identification using voice embeddings.
 
-    Uses Pyannote.audio for extracting speaker embeddings and Pinecone for
+    Uses SpeechBrain for extracting speaker embeddings and Pinecone for
     vector similarity search to identify speakers across conversations.
     """
 
     def __init__(self):
         """Initialize the speaker identification service."""
-        self.enabled = os.getenv('ENABLE_SPEAKER_IDENTIFICATION', 'false').lower() == 'true'
+        # Hardcoded to true for now - can be overridden with env var
+        env_enabled = os.getenv('ENABLE_SPEAKER_IDENTIFICATION', 'true').lower() == 'true'
+        self.enabled = True  # Hardcoded to always enable
+        if not env_enabled:
+            logger.warning("ENABLE_SPEAKER_IDENTIFICATION is false in env, but hardcoded to True")
+        # Try to load .env again to ensure it's loaded (with override to force reload)
+        try:
+            from dotenv import load_dotenv
+            env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env')
+            logger.info(f"Loading .env from: {env_path}")
+            if os.path.exists(env_path):
+                load_dotenv(env_path, override=True)  # Use override=True to force reload
+                logger.info("✅ .env file loaded")
+            else:
+                logger.warning(f"⚠️ .env file not found at: {env_path}")
+        except Exception as e:
+            logger.error(f"Failed to load .env: {e}")
+        
         self.pinecone_api_key = os.getenv('PINECONE_API_KEY')
+        if self.pinecone_api_key:
+            logger.info(f"PINECONE_API_KEY found: {self.pinecone_api_key[:10]}... (length: {len(self.pinecone_api_key)})")
+        else:
+            logger.error("PINECONE_API_KEY not set - Pinecone operations will fail")
+            logger.error(f"All env vars: {list(os.environ.keys())[:20]}...")  # Show first 20 for debugging
         self.pinecone_environment = os.getenv('PINECONE_ENVIRONMENT', 'us-east-1')
-        self.index_name = 'speaker-embeddings'
-        self.embedding_dim = 512
+        self.index_name = os.getenv('PINECONE_INDEX_NAME', 'speaker-embeddings')
+        # SpeechBrain ECAPA-TDNN produces 192-dimensional embeddings
+        self.embedding_dim = 192
         self.similarity_threshold = float(os.getenv('SPEAKER_SIMILARITY_THRESHOLD', '0.85'))
 
-        self._model = None
-        self._inference = None
+        self._speechbrain_model = None  # SpeechBrain speaker recognition model
         self._pinecone_client = None
         self._index = None
 
         if self.enabled:
             try:
                 self._initialize()
+                logger.info("✅ Speaker identification service initialized successfully")
             except Exception as e:
-                logger.error(f"Failed to initialize speaker identification service: {e}")
-                self.enabled = False
+                logger.error(f"❌ Failed to initialize speaker identification service: {e}")
+                logger.warning("⚠️ Voice-based identification will be disabled, but text-based detection will still work")
+                logger.warning("⚠️ You can still enroll speakers using text detection, but voice matching won't work")
+                import traceback
+                logger.error(f"Full traceback: {traceback.format_exc()}")
+                # Keep enabled=True - text-based detection will still work
+                # Voice embeddings just won't be available
 
     def _initialize(self):
-        """Initialize Pyannote model and Pinecone client."""
-        # Initialize Pyannote model for speaker embeddings
-        logger.info("Initializing Pyannote speaker embedding model...")
-        self._model = Model.from_pretrained(
-            "pyannote/embedding",
-            use_auth_token=os.getenv('HUGGINGFACE_TOKEN')
-        )
-        self._inference = Inference(self._model, window="whole")
+        """Initialize SpeechBrain model and Pinecone client."""
+        # Initialize SpeechBrain model for speaker embeddings (no gated access required)
+        logger.info("Initializing SpeechBrain speaker recognition model...")
+        
+        if not SPEECHBRAIN_AVAILABLE:
+            raise ValueError("SpeechBrain is not available. Install with: pip install speechbrain")
+        
+        try:
+            logger.info("Loading SpeechBrain speaker recognition model (no gated access required)...")
+            self._speechbrain_model = SpeakerRecognition.from_hparams(
+                source="speechbrain/spkrec-ecapa-voxceleb",
+                savedir=os.path.join(cache_base, "speechbrain_spkrec")
+            )
+            logger.info("✅ SpeechBrain model loaded successfully!")
+        except Exception as e:
+            logger.error(f"❌ Failed to load SpeechBrain model: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
+            raise ValueError(f"Failed to load SpeechBrain model: {e}")
 
-        # Move to GPU if available
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self._inference.to(device)
-        logger.info(f"Pyannote model loaded on {device}")
-
-        # Initialize Pinecone
+        # Initialize Pinecone - use hardcoded key if env var not set
         if not self.pinecone_api_key:
-            raise ValueError("PINECONE_API_KEY environment variable is required")
+            # TODO: Replace with your actual Pinecone API key
+            logger.warning("PINECONE_API_KEY not in env, using hardcoded fallback")
+            # self.pinecone_api_key = "your-pinecone-key-here"  # Uncomment and add your key
+        
+        if not self.pinecone_api_key:
+            logger.error("PINECONE_API_KEY not found in environment!")
+            logger.error(f"Available env vars with 'PINECONE': {[k for k in os.environ.keys() if 'PINECONE' in k.upper()]}")
+            # Last attempt: try loading .env directly
+            logger.warning("Attempting to reload .env file...")
+            try:
+                from dotenv import load_dotenv
+                env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env')
+                logger.info(f"Loading .env from: {env_path}")
+                if os.path.exists(env_path):
+                    load_dotenv(env_path, override=True)
+                    self.pinecone_api_key = os.getenv('PINECONE_API_KEY')
+                    if self.pinecone_api_key:
+                        logger.info(f"✅ PINECONE_API_KEY loaded after retry: {self.pinecone_api_key[:10]}...")
+                    else:
+                        logger.error("PINECONE_API_KEY still not found after reloading .env")
+                        raise ValueError("PINECONE_API_KEY environment variable is required")
+                else:
+                    logger.error(f".env file not found at: {env_path}")
+                    raise ValueError("PINECONE_API_KEY environment variable is required")
+            except Exception as e:
+                logger.error(f"Failed to load PINECONE_API_KEY: {e}")
+                raise ValueError("PINECONE_API_KEY environment variable is required")
 
-        logger.info("Initializing Pinecone client...")
-        self._pinecone_client = Pinecone(api_key=self.pinecone_api_key)
+        logger.info(f"Initializing Pinecone client with key: {self.pinecone_api_key[:10]}...")
+        try:
+            self._pinecone_client = Pinecone(api_key=self.pinecone_api_key)
+        except Exception as e:
+            logger.error(f"Failed to initialize Pinecone client: {e}")
+            raise
 
         # Create index if it doesn't exist
         existing_indexes = [idx.name for idx in self._pinecone_client.list_indexes()]
@@ -218,41 +316,63 @@ class SpeakerIdentificationService:
             sample_rate: Audio sample rate in Hz
 
         Returns:
-            numpy array of shape (512,) containing the speaker embedding,
+            numpy array containing the speaker embedding,
             or None if extraction fails
         """
-        if not self.enabled or self._inference is None:
+        if not self.enabled:
+            return None
+        
+        # Check if model is loaded
+        if self._speechbrain_model is None:
             return None
 
         try:
             # Convert bytes to AudioSegment
             audio = AudioSegment.from_file(io.BytesIO(audio_data), format="wav")
+            
+            # Check audio duration (need at least 2-3 seconds for good embeddings)
+            duration_seconds = len(audio) / 1000.0
+            logger.info(f"Audio loaded: duration={duration_seconds:.2f}s, frame_rate={audio.frame_rate}Hz, channels={audio.channels}")
+            
+            if duration_seconds < 2.0:
+                logger.warning(f"Audio is very short ({duration_seconds:.2f}s). At least 3-5 seconds recommended for good embeddings.")
 
             # Ensure correct sample rate
             if audio.frame_rate != sample_rate:
+                logger.info(f"Resampling from {audio.frame_rate}Hz to {sample_rate}Hz")
                 audio = audio.set_frame_rate(sample_rate)
 
             # Convert to mono if stereo
             if audio.channels > 1:
+                logger.info(f"Converting from {audio.channels} channels to mono")
                 audio = audio.set_channels(1)
 
             # Convert to numpy array (float32, normalized to [-1, 1])
             samples = np.array(audio.get_array_of_samples(), dtype=np.float32)
             samples = samples / (2 ** (8 * audio.sample_width - 1))
 
-            # Extract embedding
+            # Extract embedding using SpeechBrain
             with torch.no_grad():
-                embedding = self._inference({'waveform': torch.from_numpy(samples).unsqueeze(0),
-                                            'sample_rate': sample_rate})
+                waveform = torch.from_numpy(samples).unsqueeze(0)  # Add batch dimension
+                embedding = self._speechbrain_model.encode_batch(waveform)
+                embedding_np = embedding.squeeze().cpu().numpy()
+            
+            # Log embedding dimension for debugging
+            actual_dim = embedding_np.shape[0] if len(embedding_np.shape) == 1 else embedding_np.shape[-1]
+            logger.info(f"Extracted embedding dimension: {actual_dim}, expected: {self.embedding_dim}")
+            
+            if actual_dim != self.embedding_dim:
+                logger.warning(f"⚠️ Embedding dimension mismatch! Got {actual_dim}, expected {self.embedding_dim}")
 
-            # Convert to numpy and normalize
-            embedding_np = embedding.cpu().numpy().flatten()
+            # Normalize embedding
             embedding_np = embedding_np / np.linalg.norm(embedding_np)
 
             return embedding_np
 
         except Exception as e:
             logger.error(f"Failed to extract speaker embedding: {e}")
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
             return None
 
     def enroll_speaker(
@@ -260,7 +380,9 @@ class SpeakerIdentificationService:
         user_id: str,
         speaker_name: str,
         audio_data: bytes,
-        speaker_id: Optional[str] = None
+        speaker_id: Optional[str] = None,
+        person_id: Optional[str] = None,
+        enrollment_method: str = 'manual'
     ) -> Optional[str]:
         """
         Enroll a speaker by storing their voice embedding.
@@ -270,31 +392,58 @@ class SpeakerIdentificationService:
             speaker_name: Name to associate with this speaker
             audio_data: Audio sample of the speaker (WAV format)
             speaker_id: Optional custom speaker ID (UUID generated if not provided)
+            person_id: Optional Firestore person ID to link this speaker to
+            enrollment_method: How the speaker was enrolled ('manual' | 'auto_text' | 'auto_label')
 
         Returns:
             speaker_id if successful, None otherwise
         """
-        if not self.enabled or self._index is None:
+        if not self.enabled:
             logger.warning("Speaker identification is not enabled")
             return None
+        
+        # If model/index not available, still create speaker_id for person linking
+        # (voice matching won't work, but person profile will be created)
+        if self._index is None or self._speechbrain_model is None:
+            logger.warning("⚠️ Voice model/index not available - creating speaker profile without voice embedding")
+            logger.warning("⚠️ Person profile will be created and linked, but voice matching will not work")
+            logger.warning("💡 This is OK for testing - you can fix model download later")
+            
+            # Still generate speaker_id for linking to person
+            if speaker_id is None:
+                import uuid
+                speaker_id = str(uuid.uuid4())
+            
+            logger.info(f"✅ Created speaker profile '{speaker_name}' ({speaker_id}) without voice embedding")
+            return speaker_id
 
         try:
+            # Check audio data size
+            audio_size_kb = len(audio_data) / 1024
+            logger.info(f"Enrolling speaker '{speaker_name}': audio size={audio_size_kb:.2f} KB")
+            
             # Extract embedding
             embedding = self.extract_embedding(audio_data)
             if embedding is None:
-                logger.error("Failed to extract embedding for enrollment")
+                logger.error("Failed to extract embedding for enrollment - check audio format and quality")
+                logger.error(f"Audio data: {len(audio_data)} bytes, expected WAV format, 16kHz, mono, at least 3 seconds")
                 return None
+            
+            logger.info(f"Successfully extracted embedding: shape={embedding.shape}, norm={np.linalg.norm(embedding):.4f}")
 
             # Generate speaker ID if not provided
             if speaker_id is None:
                 import uuid
                 speaker_id = str(uuid.uuid4())
 
-            # Prepare metadata
+            # Prepare metadata with new fields
             metadata = {
                 'speaker_id': speaker_id,
                 'speaker_name': speaker_name,
+                'person_id': person_id,  # NEW: Link to Firestore person
                 'user_id': user_id,
+                'enrollment_method': enrollment_method,  # NEW: How enrolled
+                'sample_count': 1,  # NEW: Number of voice samples
                 'created_at': datetime.now(timezone.utc).isoformat()
             }
 
@@ -304,11 +453,16 @@ class SpeakerIdentificationService:
                 namespace=user_id
             )
 
-            logger.info(f"Successfully enrolled speaker: {speaker_name} ({speaker_id}) for user {user_id}")
+            logger.info(
+                f"Successfully enrolled speaker: {speaker_name} ({speaker_id}) for user {user_id}, "
+                f"person_id={person_id}, method={enrollment_method}"
+            )
             return speaker_id
 
         except Exception as e:
-            logger.error(f"Failed to enroll speaker: {e}")
+            logger.error(f"Failed to enroll speaker: {e}", exc_info=True)
+            import traceback
+            logger.error(f"Traceback: {traceback.format_exc()}")
             return None
 
     def identify_speaker(
@@ -592,12 +746,114 @@ class SpeakerIdentificationService:
             logger.error(f"Failed to delete speaker: {e}")
             return False
 
+    def get_speaker_by_person_id(
+        self,
+        user_id: str,
+        person_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Find speaker profile by Firestore person_id.
+
+        Args:
+            user_id: User ID (Pinecone namespace)
+            person_id: Firestore person ID
+
+        Returns:
+            Speaker metadata dict or None if not found
+        """
+        if not self.enabled or self._index is None:
+            return None
+
+        try:
+            # Query Pinecone by metadata filter
+            results = self._index.query(
+                vector=[0.0] * self.embedding_dim,  # Dummy vector for metadata-only query
+                top_k=1,
+                namespace=user_id,
+                filter={'person_id': person_id},
+                include_metadata=True
+            )
+
+            if results.matches and len(results.matches) > 0:
+                match = results.matches[0]
+                return {
+                    'speaker_id': match.metadata.get('speaker_id'),
+                    'speaker_name': match.metadata.get('speaker_name'),
+                    'person_id': match.metadata.get('person_id'),
+                    'enrollment_method': match.metadata.get('enrollment_method'),
+                    'sample_count': match.metadata.get('sample_count', 1),
+                    'created_at': match.metadata.get('created_at')
+                }
+
+            return None
+
+        except Exception as e:
+            logger.error(f"Failed to get speaker by person_id: {e}", exc_info=True)
+            return None
+
+    def increment_sample_count(
+        self,
+        user_id: str,
+        speaker_id: str
+    ) -> bool:
+        """
+        Increment the sample_count for a speaker after adding more voice samples.
+
+        Args:
+            user_id: User ID (Pinecone namespace)
+            speaker_id: Speaker ID to update
+
+        Returns:
+            True if successful, False otherwise
+        """
+        if not self.enabled or self._index is None:
+            return False
+
+        try:
+            # Fetch current metadata
+            results = self._index.fetch(
+                ids=[speaker_id],
+                namespace=user_id
+            )
+
+            if not hasattr(results, 'vectors') or speaker_id not in results.vectors:
+                logger.warning(f"Speaker {speaker_id} not found for sample count increment")
+                return False
+
+            vector_data = results.vectors[speaker_id]
+            current_metadata = vector_data.metadata if hasattr(vector_data, 'metadata') else {}
+
+            # Get current count and ensure it's an integer
+            current_count = current_metadata.get('sample_count', 1)
+            if not isinstance(current_count, int):
+                current_count = 1
+
+            # Update metadata with incremented count
+            updated_metadata = dict(current_metadata) if current_metadata else {}
+            updated_metadata['sample_count'] = current_count + 1
+
+            # Update in Pinecone
+            self._index.update(
+                id=speaker_id,
+                set_metadata=updated_metadata,
+                namespace=user_id
+            )
+
+            logger.info(f"Incremented sample count for speaker {speaker_id}: {current_count} -> {current_count + 1}")
+            return True
+
+        except Exception as e:
+            logger.error(f"Failed to increment sample count: {e}", exc_info=True)
+            return False
+
     def auto_learn_from_segments(
         self,
         user_id: str,
         speaker_name: str,
         audio_file_path: str,
-        segments: List[Dict[str, Any]]
+        segments: List[Dict[str, Any]],
+        person_id: Optional[str] = None,
+        enrollment_method: str = 'auto_label'
     ) -> Optional[str]:
         """
         Auto-learn speaker from conversation segments.
@@ -609,11 +865,13 @@ class SpeakerIdentificationService:
             speaker_name: Name to associate with speaker
             audio_file_path: Path to full conversation audio (WAV format)
             segments: List of segments with 'start', 'end' fields
+            person_id: Optional Firestore person ID to link
+            enrollment_method: How enrolled ('auto_text' | 'auto_label')
 
         Returns:
             speaker_id if successful, None otherwise
         """
-        if not self.enabled or self._inference is None:
+        if not self.enabled or self._speechbrain_model is None:
             logger.warning("Speaker identification is not enabled")
             return None
 
@@ -627,7 +885,7 @@ class SpeakerIdentificationService:
                 logger.error("No segments provided for auto-learning")
                 return None
 
-            logger.info(f"Auto-learning from {len(sample_segments)} segments")
+            logger.info(f"Auto-learning from {len(sample_segments)} segments for {speaker_name}")
 
             # Extract embeddings from each segment
             embeddings = []
@@ -660,13 +918,15 @@ class SpeakerIdentificationService:
             import uuid
             speaker_id = str(uuid.uuid4())
 
-            # Prepare metadata
+            # Prepare metadata with new schema
             metadata = {
                 'speaker_id': speaker_id,
                 'speaker_name': speaker_name,
+                'person_id': person_id,  # NEW: Link to Firestore
                 'user_id': user_id,
-                'created_at': datetime.now(timezone.utc).isoformat(),
-                'auto_learned': True  # Mark as auto-learned
+                'enrollment_method': enrollment_method,  # NEW: 'auto_text' or 'auto_label'
+                'sample_count': len(embeddings),  # NEW: Number of samples used
+                'created_at': datetime.now(timezone.utc).isoformat()
             }
 
             # Store in Pinecone

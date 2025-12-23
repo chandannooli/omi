@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, List, Dict
 
 from google.cloud import firestore
 from google.cloud.firestore_v1 import FieldFilter, transactional
@@ -50,6 +50,29 @@ def set_user_private_cloud_sync_enabled(uid: str, value: bool):
 
 
 def create_person(uid: str, data: dict):
+    """
+    Create a person profile for a user.
+
+    Args:
+        uid: User ID
+        data: Person data dict. Required: 'id', 'name'
+              Optional: 'speaker_id', 'speaker_enrolled', 'enrollment_method', 'enrollment_date'
+
+    Returns:
+        Person data dict
+    """
+    # Set defaults for speaker identification fields if not provided
+    if 'speaker_id' not in data:
+        data['speaker_id'] = None
+    if 'speaker_enrolled' not in data:
+        data['speaker_enrolled'] = False
+    if 'enrollment_method' not in data:
+        data['enrollment_method'] = None
+    if 'enrollment_date' not in data:
+        data['enrollment_date'] = None
+    if 'created_at' not in data:
+        data['created_at'] = datetime.now(timezone.utc)
+
     people_ref = db.collection('users').document(uid).collection('people')
     people_ref.document(data['id']).set(data)
     return data
@@ -98,6 +121,88 @@ def update_person(uid: str, person_id: str, name: str):
 def delete_person(uid: str, person_id: str):
     person_ref = db.collection('users').document(uid).collection('people').document(person_id)
     person_ref.delete()
+
+
+def update_person_speaker_profile(
+    uid: str,
+    person_id: str,
+    speaker_id: str,
+    enrollment_method: str = 'manual'
+) -> bool:
+    """
+    Update person with speaker profile link after voice enrollment.
+
+    Args:
+        uid: User ID
+        person_id: Person document ID
+        speaker_id: Pinecone speaker ID
+        enrollment_method: 'manual' | 'auto_text' | 'auto_label'
+
+    Returns:
+        True if successful, False if person not found
+    """
+    person_ref = db.collection('users').document(uid).collection('people').document(person_id)
+
+    # Check if person exists
+    if not person_ref.get().exists:
+        return False
+
+    # Update with speaker profile information
+    person_ref.update({
+        'speaker_id': speaker_id,
+        'speaker_enrolled': True,
+        'enrollment_method': enrollment_method,
+        'enrollment_date': datetime.now(timezone.utc)
+    })
+
+    return True
+
+
+def get_enrolled_people(uid: str, limit: int = 10) -> List[Dict]:
+    """
+    Get all people with enrolled voice profiles for a user.
+
+    Args:
+        uid: User ID
+        limit: Max number to return (default 10, max 100)
+
+    Returns:
+        List of person dicts with speaker_enrolled=True, ordered by enrollment_date
+    """
+    people_ref = db.collection('users').document(uid).collection('people')
+
+    # Query for people with speaker profiles
+    query = people_ref.where(filter=FieldFilter('speaker_enrolled', '==', True))
+
+    # Order by enrollment_date descending (most recent first)
+    query = query.order_by('enrollment_date', direction=firestore.Query.DESCENDING)
+
+    # Limit results (max 100)
+    query = query.limit(min(limit, 100))
+
+    # Execute query
+    people = query.stream()
+    return [person.to_dict() for person in people]
+
+
+def get_person_by_speaker_id(uid: str, speaker_id: str) -> Optional[Dict]:
+    """
+    Find person by their Pinecone speaker_id.
+
+    Args:
+        uid: User ID
+        speaker_id: Pinecone speaker profile ID
+
+    Returns:
+        Person dict or None if not found
+    """
+    people_ref = db.collection('users').document(uid).collection('people')
+    query = people_ref.where(filter=FieldFilter('speaker_id', '==', speaker_id)).limit(1)
+    docs = list(query.stream())
+
+    if docs:
+        return docs[0].to_dict()
+    return None
 
 
 def delete_user_data(uid: str):

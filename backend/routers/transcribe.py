@@ -65,6 +65,7 @@ from utils.other.storage import get_profile_audio_if_exists, get_user_has_speech
 from utils.other.task import safe_create_task
 from utils.pusher import connect_to_trigger_pusher
 from utils.speaker_identification import detect_speaker_from_text, get_speaker_service
+from utils.auto_learn_speaker import auto_learn_from_segment, should_auto_learn
 from utils.stt.streaming import (
     STTService,
     get_stt_service_for_language,
@@ -253,6 +254,12 @@ async def _listen(
     # Real-time speaker identification cache (speaker_id -> (speaker_name, person_id, timestamp))
     speaker_voice_cache: Dict[int, Tuple[str, str, float]] = {}
     speaker_cache_ttl = 30.0  # Cache for 30 seconds
+    
+    # Conversation-level speaker cache (conversation_id -> speaker_id -> cached_speaker_info)
+    # Persists for the entire conversation duration
+    conversation_speaker_cache: Dict[str, Dict[int, Tuple[str, str, float, str]]] = {}
+    # Format: conversation_id -> speaker_id -> (name, person_id, timestamp, source)
+    # source: 'voice_match' | 'text_detection' | 'auto_learn' | 'manual_label'
     
     # Cache shared speakers list per session to avoid repeated DB queries
     cached_shared_speakers: Optional[List[Dict[str, Any]]] = None
@@ -1038,7 +1045,7 @@ async def _listen(
     async def stream_transcript_process():
         nonlocal websocket_active, realtime_segment_buffers, realtime_photo_buffers, websocket, seconds_to_trim
         nonlocal current_conversation_id, translation_enabled, speech_profile_processed, speaker_to_person_map, suggested_segments, words_transcribed_since_last_record, last_transcript_time
-        nonlocal cached_shared_speakers, shared_speakers_cache_time
+        nonlocal cached_shared_speakers, shared_speakers_cache_time, conversation_speaker_cache
 
         while websocket_active or len(realtime_segment_buffers) > 0 or len(realtime_photo_buffers) > 0:
             await asyncio.sleep(0.6)
@@ -1144,7 +1151,27 @@ async def _listen(
                             suggested_segments.add(segment.id)
                             continue
 
-                    # Check voice cache first
+                    # Check conversation-level cache first (persists for entire conversation)
+                    if current_conversation_id and current_conversation_id in conversation_speaker_cache:
+                        conv_cache = conversation_speaker_cache[current_conversation_id]
+                        if segment.speaker_id in conv_cache:
+                            cached_name, cached_person_id, cached_time, cached_source = conv_cache[segment.speaker_id]
+                            # Conversation cache doesn't expire (only cleared when conversation ends)
+                            _send_message_event(
+                                SpeakerLabelSuggestionEvent(
+                                    speaker_id=segment.speaker_id,
+                                    person_id=cached_person_id,
+                                    person_name=cached_name,
+                                    segment_id=segment.id,
+                                )
+                            )
+                            suggested_segments.add(segment.id)
+                            speaker_to_person_map[segment.speaker_id] = (cached_person_id, cached_name)
+                            # Also update session-level cache
+                            speaker_voice_cache[segment.speaker_id] = (cached_name, cached_person_id, current_time)
+                            continue
+                    
+                    # Check voice cache (session-level, 30s TTL)
                     if segment.speaker_id in speaker_voice_cache:
                         cached_name, cached_person_id, cached_time = speaker_voice_cache[segment.speaker_id]
                         if current_time - cached_time < speaker_cache_ttl:
@@ -1158,6 +1185,13 @@ async def _listen(
                             )
                             suggested_segments.add(segment.id)
                             speaker_to_person_map[segment.speaker_id] = (cached_person_id, cached_name)
+                            # Also update conversation-level cache
+                            if current_conversation_id:
+                                if current_conversation_id not in conversation_speaker_cache:
+                                    conversation_speaker_cache[current_conversation_id] = {}
+                                conversation_speaker_cache[current_conversation_id][segment.speaker_id] = (
+                                    cached_name, cached_person_id, current_time, 'voice_match'
+                                )
                             continue
 
                     # Add to batch processing list
@@ -1214,12 +1248,22 @@ async def _listen(
                                                 identified_name = match['speaker_name']
                                                 identified_person_id = match['speaker_id']
 
-                                                # Cache the result
+                                                # Cache the result (both session and conversation level)
                                                 speaker_voice_cache[segment.speaker_id] = (
                                                     identified_name,
                                                     identified_person_id,
                                                     current_time
                                                 )
+                                                # Conversation-level cache (persists for entire conversation)
+                                                if current_conversation_id:
+                                                    if current_conversation_id not in conversation_speaker_cache:
+                                                        conversation_speaker_cache[current_conversation_id] = {}
+                                                    conversation_speaker_cache[current_conversation_id][segment.speaker_id] = (
+                                                        identified_name,
+                                                        identified_person_id,
+                                                        current_time,
+                                                        'voice_match'
+                                                    )
 
                                                 # Send suggestion event
                                                 _send_message_event(
@@ -1247,6 +1291,19 @@ async def _listen(
                         print(f"Speaker identification error: {e}", uid, session_id)
 
                 # Text-based detection for segments that still need identification
+                # Get audio file for auto-learning (re-fetch if needed, as it may have been deleted after voice ID)
+                audio_file_path_for_text_detection = None
+                full_audio_for_text_detection = None
+                if current_conversation_id:
+                    try:
+                        from utils.other.storage import get_conversation_recording_if_exists
+                        from pydub import AudioSegment as PydubAudioSegment
+                        audio_file_path_for_text_detection = get_conversation_recording_if_exists(uid, current_conversation_id)
+                        if audio_file_path_for_text_detection and os.path.exists(audio_file_path_for_text_detection):
+                            full_audio_for_text_detection = PydubAudioSegment.from_wav(audio_file_path_for_text_detection)
+                    except Exception as e:
+                        print(f"Could not load audio for text detection auto-learn: {e}", uid, session_id)
+                
                 for segment in segments_needing_identification:
                     if segment.id in suggested_segments:
                         continue
@@ -1255,6 +1312,8 @@ async def _listen(
                     if detected_name:
                         person = user_db.get_person_by_name(uid, detected_name)
                         person_id = person['id'] if person else ''
+                        
+                        # Send suggestion event (existing behavior)
                         _send_message_event(
                             SpeakerLabelSuggestionEvent(
                                 speaker_id=segment.speaker_id,
@@ -1264,6 +1323,57 @@ async def _listen(
                             )
                         )
                         suggested_segments.add(segment.id)
+                        
+                        # NEW: Auto-learn voice if conditions met
+                        if current_conversation_id and full_audio_for_text_detection:
+                            try:
+                                # Calculate audio duration
+                                audio_duration = segment.end - segment.start
+                                
+                                # Check if we should auto-learn
+                                should_learn, skip_reason = should_auto_learn(
+                                    uid=uid,
+                                    detected_name=detected_name,
+                                    audio_duration_seconds=audio_duration,
+                                    min_duration=2.0
+                                )
+                                
+                                if should_learn:
+                                    # Extract segment audio
+                                    start_ms = int(segment.start * 1000)
+                                    end_ms = int(segment.end * 1000)
+                                    segment_audio = full_audio_for_text_detection[start_ms:end_ms]
+                                    
+                                    # Convert to WAV bytes
+                                    buffer = io.BytesIO()
+                                    segment_audio.export(buffer, format='wav')
+                                    audio_bytes = buffer.getvalue()
+                                    
+                                    # Auto-learn (runs in background, non-blocking)
+                                    result = auto_learn_from_segment(
+                                        uid=uid,
+                                        detected_name=detected_name,
+                                        audio_data=audio_bytes,
+                                        conversation_id=current_conversation_id,
+                                        segment_start=segment.start,
+                                        segment_end=segment.end
+                                    )
+                                    
+                                    if result.success:
+                                        # Update cache for rest of conversation
+                                        speaker_voice_cache[segment.speaker_id] = (
+                                            detected_name,
+                                            result.person_id,
+                                            current_time
+                                        )
+                                        speaker_to_person_map[segment.speaker_id] = (result.person_id, detected_name)
+                                        print(f"✅ Auto-enrolled {detected_name} from text detection: person={result.person_id}, speaker={result.speaker_id}", uid, session_id)
+                                    else:
+                                        print(f"⚠️ Auto-learn failed for {detected_name}: {result.error}", uid, session_id)
+                                else:
+                                    print(f"⏭️ Skipping auto-learn for {detected_name}: {skip_reason}", uid, session_id)
+                            except Exception as e:
+                                print(f"Error during auto-learn for {detected_name}: {e}", uid, session_id)
 
     image_chunks = {str: any}  # A temporary in-memory cache for image chunks
 
@@ -1534,6 +1644,11 @@ async def _listen(
     except Exception as e:
         print(f"Error during WebSocket operation: {e}", uid, session_id)
     finally:
+        # Clear conversation-level cache when WebSocket closes
+        if current_conversation_id and current_conversation_id in conversation_speaker_cache:
+            del conversation_speaker_cache[current_conversation_id]
+            print(f"Cleared conversation cache for {current_conversation_id}", uid, session_id)
+        
         if not use_custom_stt and last_usage_record_timestamp:
             transcription_seconds = int(time.time() - last_usage_record_timestamp)
             words_to_record = words_transcribed_since_last_record
