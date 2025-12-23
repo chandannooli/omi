@@ -1391,16 +1391,16 @@ async def _listen(
                                             if not identified_name:
                                                 try:
                                                     matches = speaker_service.identify_speaker(
-                                            user_id=uid,
+                                                        user_id=uid,
                                                         audio_data=audio_bytes,
-                                            top_k=1,
-                                            include_shared=True,
-                                            cached_shared_speakers=cached_shared_speakers
-                                        )
-                                            if matches and len(matches) > 0:
-                                                match = matches[0]
-                                                identified_name = match['speaker_name']
-                                                identified_person_id = match['speaker_id']
+                                                        top_k=1,
+                                                        include_shared=True,
+                                                        cached_shared_speakers=cached_shared_speakers
+                                                    )
+                                                    if matches and len(matches) > 0:
+                                                        match = matches[0]
+                                                        identified_name = match['speaker_name']
+                                                        identified_person_id = match['speaker_id']
                                                         match_source = 'pinecone'
                                                 except Exception as e:
                                                     print(f"Error in Pinecone identification: {e}", uid, session_id)
@@ -1449,7 +1449,7 @@ async def _listen(
                     except Exception as e:
                         # Only log if it's not a bucket configuration issue (avoid spam)
                         if "bucket" not in str(e).lower():
-                        print(f"Speaker identification error: {e}", uid, session_id)
+                            print(f"Speaker identification error: {e}", uid, session_id)
 
                 # Text-based detection for segments that still need identification
                 # Get audio file for auto-learning (re-fetch if needed, as it may have been deleted after voice ID)
